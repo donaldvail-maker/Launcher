@@ -22,6 +22,8 @@ import subprocess
 import sys
 import time
 
+VERSION = "0.2.0"       # also read by bandwagon-launcher-update to see what is installed
+
 # Before the rename the settings were called SDRTERM_*; they still work.
 APPS_DIR = os.environ.get("BANDWAGON_APPS") or os.environ.get("SDRTERM_APPS") or "/opt/apps"
 DATA_DIR = os.environ.get("BANDWAGON_DATA") or os.environ.get("SDRTERM_DATA") or "/var/lib/bandwagon"

@@ -1,0 +1,45 @@
+# Launcher releases for the Pi auto-update (the Pis check once a night).
+#
+# Every day at about 5 PM Pacific (01:05 UTC; 6:05 PM during daylight saving) this checks the default branch: when VERSION in
+# launcher/launcher.py has no release yet, it runs the tests and publishes release vVERSION with
+# launcher-VERSION.tar.gz and its .sha256. "Publish now": Actions tab > release > Run workflow.
+# So to ship a change: bump VERSION, merge to the default branch, and it goes out at 5 PM (or run it by hand).
+name: release
+on:
+  schedule:
+    - cron: "5 1 * * *"
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: release
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: New version?
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(sed -n 's/^VERSION = "\(.*\)"/\1/p' launcher/launcher.py)
+          echo "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "bad VERSION '$v'"; exit 1; }
+          echo "VER=$v" >> "$GITHUB_ENV"
+          if gh release view "v$v" >/dev/null 2>&1; then
+            echo "v$v is already released: nothing to do"; echo "NEW=no" >> "$GITHUB_ENV"
+          else
+            echo "NEW=yes" >> "$GITHUB_ENV"
+          fi
+      - name: Tests
+        if: env.NEW == 'yes'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq python3-pygame
+          SDL_VIDEODRIVER=dummy /usr/bin/python3 -m unittest discover -s tests -v
+      - name: Package and publish
+        if: env.NEW == 'yes'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tar --exclude='__pycache__' -czf "launcher-$VER.tar.gz" launcher README.md
+          sha256sum "launcher-$VER.tar.gz" > "launcher-$VER.tar.gz.sha256"
+          gh release create "v$VER" "launcher-$VER.tar.gz" "launcher-$VER.tar.gz.sha256" \
+            --target "$GITHUB_SHA" --title "Launcher $VER" --generate-notes

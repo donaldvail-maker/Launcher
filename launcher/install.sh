@@ -1,5 +1,6 @@
 #!/bin/sh
 # Installs the launcher on a Raspberry Pi (run with sudo). It does not touch any app.
+# Also installs the nightly auto-update from GitHub releases (bandwagon-launcher-update; settings in /etc/bandwagon/launcher-update.conf).
 # After this, apps go in /opt/apps/<name>/app.json (see docs/BANDWAGON-GUIDE.md).
 # Safe to run again. On a Pi installed before the rename (sdrterm names) it moves everything to the bandwagon names and
 # leaves symlinks at the old paths, so MeshHop's updater and old app manifests keep working.
@@ -53,7 +54,39 @@ visudo -cf /etc/sudoers.d/bandwagon >/dev/null || { rm -f /etc/sudoers.d/bandwag
 install -m 644 "$HERE/bandwagon-launcher.service" /etc/systemd/system/bandwagon-launcher.service
 chown -R bandwagon:bandwagon /var/lib/bandwagon
 chmod 755 /var/lib/bandwagon      # apps run as other users and must be able to reach their data folder
+# auto-update: once a night, the newest GitHub release (bandwagon-launcher-update --check to see, --rollback to go back)
+install -d -m 755 /etc/bandwagon
+install -m 755 "$HERE/bandwagon-launcher-update" /usr/local/sbin/bandwagon-launcher-update
+[ -f /etc/bandwagon/launcher-update.conf ] || cat > /etc/bandwagon/launcher-update.conf <<UPDEOF
+# Launcher auto-update (sudo bandwagon-launcher-update --check). enabled = no turns it off.
+repo = donaldvail-maker/Launcher
+enabled = yes
+UPDEOF
+cat > /etc/systemd/system/bandwagon-launcher-update.service <<UPDEOF
+[Unit]
+Description=Install the newest Launcher release from GitHub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/bandwagon-launcher-update
+Nice=10
+UPDEOF
+cat > /etc/systemd/system/bandwagon-launcher-update.timer <<UPDEOF
+[Unit]
+Description=Check for a Launcher update once a night
+
+[Timer]
+OnCalendar=*-*-* 03:15
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UPDEOF
 systemctl daemon-reload
+systemctl enable --now bandwagon-launcher-update.timer
 systemctl enable bandwagon-launcher.service      # the unit's Alias= keeps `systemctl is-active sdrterm-launcher` (old MeshHop updater) working
 [ "$MIG" = 1 ] && systemctl start bandwagon-launcher.service || true     # it was running before the move
 [ "$VNC_WAS" = 1 ] && echo "Screen sharing was installed: run its installer from the private DevTools repo (screenshare/install.sh) once more to start it under the new name."
