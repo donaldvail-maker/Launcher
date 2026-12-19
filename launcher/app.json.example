@@ -1,0 +1,8 @@
+{
+  "id": "bandwagon",
+  "name": "BandWagon",
+  "icon": "icon.png",
+  "exec": "/opt/bandwagon/bandwagon-launch",
+  "needs": ["display", "usb-sdr"],
+  "stop": "systemctl stop bandwagon"
+}

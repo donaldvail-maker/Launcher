@@ -1,0 +1,7 @@
+{
+  "id": "hello",
+  "name": "Hello app",
+  "description": "A minimal example app: shows a window, Esc returns to the launcher",
+  "exec": "/usr/bin/python3 hello.py",
+  "needs": ["display"]
+}

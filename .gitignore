@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.bak-*
+.claude/
+CLAUDE.md
+NOTES-*.md
+*-url
+report-url
+bandwagon-reports/

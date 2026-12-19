@@ -1,0 +1,25 @@
+[Unit]
+Description=BandWagon launcher (boot menu that starts one app at a time)
+After=systemd-user-sessions.service systemd-udev-settle.service
+Conflicts=getty@tty1.service
+Before=getty.target
+
+[Service]
+# Runs as root so it can start each app as the user named in that app's manifest, and reboot or power off.
+PAMName=login
+WorkingDirectory=/var/lib/bandwagon
+Environment=TERM=linux LANG=C.UTF-8 LC_ALL=C.UTF-8 PYTHONUNBUFFERED=1 SDL_VIDEODRIVER=kmsdrm SDL_RENDER_DRIVER=opengles2 PYGAME_HIDE_SUPPORT_PROMPT=1
+ExecStart=/usr/bin/python3 /opt/bandwagon-launcher/launcher.py
+StandardInput=tty-force
+StandardOutput=tty
+StandardError=journal
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=yes
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+Alias=sdrterm-launcher.service

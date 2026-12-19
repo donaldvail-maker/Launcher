@@ -1,0 +1,1 @@
+{"id":"meshhop","name":"MeshHop","description":"MeshCore messaging terminal","exec":"/opt/meshhop/meshhop-launch","user":"meshhop","groups":["dialout","tty","video","input","render","audio"],"cwd":"/var/lib/meshhop","needs":["display","usb-serial"],"stop":"systemctl stop meshhop","env":{"ESCDELAY":"25"}}
