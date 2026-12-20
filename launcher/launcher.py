@@ -676,10 +676,13 @@ class FieldSkin:
         o = pg.Surface((W, H), pg.SRCALPHA)
         for y in range(0, H, 3):
             pg.draw.line(o, (0, 0, 0, self.scan), (0, y), (W, y))
+        # the edge darkening goes on its own layer: drawn straight onto this one it would replace the scan lines
+        v = pg.Surface((W, H), pg.SRCALPHA)
         dark = 120 if self.curve else 55
         for i in range(30):
-            pg.draw.rect(o, (0, 0, 0, int(dark * (1 - i / 30) ** 2)), (i * 5, i * 3, W - i * 10, H - i * 6), 5,
+            pg.draw.rect(v, (0, 0, 0, int(dark * (1 - i / 30) ** 2)), (i * 5, i * 3, W - i * 10, H - i * 6), 5,
                          border_radius=90)
+        o.blit(v, (0, 0))
         return o
 
     def _tube(self):
