@@ -413,6 +413,7 @@ class Status:
         self.at = 0.0
         self.cpu = None
         self.left, self.right, self.alert = [], ("", DIM), None
+        self.nums = {}                                      # the same readings as numbers, for gauges
 
     def get(self, now=None):
         now = time.time() if now is None else now
@@ -443,11 +444,23 @@ class Status:
         if th:
             left.append(th)
         self.left = left
+        nums = {"cpu": pct, "temp": int(t) / 1000.0 if t.isdigit() else None, "mem": used, "memtotal": total,
+                "power": th}
+        try:
+            s = os.statvfs("/")
+            nums["disk"], nums["disktotal"] = s.f_bavail * s.f_frsize, s.f_blocks * s.f_frsize
+        except OSError:
+            pass
         iface = default_iface(read_text("/proc/net/route"))
+        nums["iface"] = iface
+        nums["wifi"] = None
+        nums["ip"] = local_ip() if iface else ""
+        self.nums = nums
         if iface is None:
             self.right = ("No network", WARN)
         else:
             q = wifi_quality(read_text("/proc/net/wireless"), iface) if iface.startswith("wl") else None
+            nums["wifi"] = q
             kind = "Wi-Fi %d%%" % q if q is not None else "Wi-Fi" if iface.startswith("wl") else "Wired"
             self.right = ("%s  %s  %s" % (socket.gethostname(), kind, local_ip()), TEXT)
         self.alert = None
@@ -476,11 +489,8 @@ class Menu:
         self.skin = None                                    # set by set_skin: None = the plain look
 
     def set_skin(self, name):
-        """"terminal": the green-screen look. Anything else: the plain look."""
-        if name != "terminal":
-            self.skin = None
-            return
-        self.skin = TerminalSkin(self.pg, self.scr)
+        """One of FIELD_SKINS (field-color, field-white, field-amber, field-green). Anything else: the plain look."""
+        self.skin = FieldSkin(self.pg, self.scr, FIELD_SKINS[name]) if name in FIELD_SKINS else None
 
     def status_bar(self):
         """The strip along the top: time, CPU, memory, disk, power on the left, the network on the right; a weather
@@ -605,195 +615,351 @@ class Menu:
         return rects, acts
 
 
-# ---------------------------------------------------------------- the green-screen skin
-G = (70, 255, 130)                 # phosphor green
-GM = (40, 170, 85)                 # dimmer
-GD = (20, 90, 45)                  # dim lines
-GBG = (3, 14, 7)                   # the tube's black
+# ---------------------------------------------------------------- the field-computer skins
+# bright, normal, dim, background; the title
+FIELD_SKINS = {
+    "field-amber": {"pal": ((255, 196, 92), (226, 156, 58), (122, 78, 26), (20, 11, 3)),
+                    "title": "OUTPOST FIELD TERMINAL"},
+    "field-green": {"pal": ((120, 255, 150), (70, 205, 105), (28, 104, 52), (4, 15, 7)),
+                    "title": "OUTPOST FIELD TERMINAL"},
+    "field-white": {"pal": ((232, 238, 224), (176, 186, 168), (84, 92, 80), (9, 11, 9)),
+                    "title": "OUTPOST FIELD TERMINAL"},
+    # white, with colour: an accent for the selection and frames, gauges green / amber / red, icons in colour
+    "field-color": {"pal": ((236, 240, 232), (182, 190, 176), (78, 86, 80), (9, 11, 12)),
+                    "title": "OUTPOST FIELD TERMINAL", "accent": (90, 200, 255), "ok": (110, 226, 120),
+                    "warn": (255, 188, 64), "bad": (255, 84, 64), "color_icons": True},
+}
 
 
-class TerminalSkin:
-    """An old green-phosphor terminal: monospaced capitals, bracketed fields, the selected program in inverse video,
-    icons tinted green, a soft glow, scan lines and darker corners. Same menu, same keys and clicks as the plain look."""
+class FieldSkin:
+    """A rugged field computer on a curved monochrome tube: chunky pixel lettering, live gauges, the programs as a
+    menu on the left and the chosen one's data on the right, bloom, scan lines, a bulging screen and glass glare.
+    Same keys; a tap on a program (or on its data panel) starts it, as before."""
 
-    def __init__(self, pg, scr):
+    CURVE = 0.055
+
+    def __init__(self, pg, scr, look):
         self.pg, self.scr = pg, scr
+        self.pal = look["pal"]
+        self.title = look["title"]
+        b = self.pal[0]                                     # the plain ones: every colour is the phosphor's
+        self.A, self.OK, self.WARN, self.BAD = (look.get("accent", b), look.get("ok", b), look.get("warn", b),
+                                                look.get("bad", b))
+        self.color_icons = look.get("color_icons", False)
         mono = pg.font.match_font("dejavusansmono,liberationmono,freemono,monospace") or None
-        self.f_big = pg.font.Font(mono, 46)
-        self.f_mid = pg.font.Font(mono, 27)
-        self.f_sm = pg.font.Font(mono, 19)
-        self.f_xs = pg.font.Font(mono, 16)
+        bold = pg.font.match_font("dejavusansmono,liberationmono,freemono,monospace", bold=True) or mono
+        self.p_big = pg.font.Font(bold, 25)                 # drawn twice the size, pixel by pixel
+        self.p_mid = pg.font.Font(bold, 17)
+        self.p_sm = pg.font.Font(bold, 12)
+        self.f = pg.font.Font(mono, 19)
+        self.f_sm = pg.font.Font(mono, 16)
+        self.canvas = pg.Surface((W, H)).convert()
+        self.lines = self._lines().convert_alpha()
+        self.tube = self._tube().convert_alpha()
+        self.map = self._curve_map()
         self.icons = {}
-        self.overlay = self._overlay().convert_alpha()
-        self.last = None                                    # what the last frame showed, and its buttons
+        self.last = None
+        self.final = None                                   # the last finished picture, without the cursor
+        self.cursor = self.cursor_t = None                  # the blinking cursor, flat and on the tube
+        self.shown_blink = None
 
-    @staticmethod
-    def short(txt):
-        """Status fields in the terminal's shorter capitals: CPU 38C 4%, RAM 0.3/4.0G, DSK 948G, PWR OK."""
-        s = txt.upper().replace("   ", " ").replace("  ", " ")
-        for a, b in ((" C ", "C "), ("DISK ", "DSK "), (" GB FREE", "G"), (" GB", "G"), ("POWER ", "PWR "),
-                     ("WI-FI ", "WIFI ")):
-            s = s.replace(a, b)
-        return "[" + s + "]"
-
-    def _overlay(self):
-        """Scan lines (every third line darker) and the tube's darker corners, made once."""
+    # ---- made once
+    def _lines(self):
+        """Scan lines and a slight darkening towards the edges, laid on the flat picture."""
         pg = self.pg
         o = pg.Surface((W, H), pg.SRCALPHA)
         for y in range(0, H, 3):
-            pg.draw.line(o, (0, 0, 0, 70), (0, y), (W, y))
-        steps = 40
-        for i in range(steps):                              # vignette: dark rounded frames, fading inwards
-            a = int(150 * (1 - i / steps) ** 2.2)
-            pg.draw.rect(o, (0, 0, 0, a), (i * 4, i * 3, W - i * 8, H - i * 6), 4, border_radius=60)
+            pg.draw.line(o, (0, 0, 0, 95), (0, y), (W, y))
+        for i in range(30):
+            pg.draw.rect(o, (0, 0, 0, int(120 * (1 - i / 30) ** 2)), (i * 5, i * 3, W - i * 10, H - i * 6), 5,
+                         border_radius=90)
         return o
 
-    def t(self, s, font, col, pos, anchor="topleft", maxw=None):
-        if maxw:
-            while len(s) > 3 and font.size(s)[0] > maxw:
-                s = s[:-2]
+    def _tube(self):
+        """The glass and the black plastic round it: everything outside the rounded screen is case; a soft glare
+        top left and a thin reflection along the top."""
+        pg = self.pg
+        o = pg.Surface((W, H), pg.SRCALPHA)
+        o.fill((10, 10, 11, 255))
+        screen = pg.Rect(14, 12, W - 28, H - 24)
+        pg.draw.rect(o, (0, 0, 0, 0), screen, border_radius=46)
+        for i in range(10):                                 # the glass sits a little inside the case: a shadow rim
+            pg.draw.rect(o, (0, 0, 0, 160 - i * 16), screen.inflate(-i * 2, -i * 2), 2, border_radius=46 - i)
+        glare = pg.Surface((W, H), pg.SRCALPHA)
+        for i in range(24):
+            r = pg.Rect(0, 0, 760 - i * 22, 300 - i * 9)
+            r.center = (330, 130)
+            pg.draw.ellipse(glare, (255, 255, 255, 2), r)
+        pg.draw.arc(glare, (255, 255, 255, 26), pg.Rect(60, 26, W - 120, 260), 0.35, 2.8, 2)
+        o.blit(glare, (0, 0))
+        return o
+
+    def _curve_map(self):
+        """For every pixel on the tube, which pixel of the flat picture shows there (a bulging screen); None if
+        numpy is missing, then the picture is shown flat."""
+        try:
+            import numpy as np
+        except ImportError:
+            return None
+        k = self.CURVE
+        u = (np.arange(W) + 0.5) / W * 2 - 1
+        v = (np.arange(H) + 0.5) / H * 2 - 1
+        U, V = np.meshgrid(u, v, indexing="ij")             # shape (W, H), as surfarray has it
+        su = U * (1 + k * V * V)
+        sv = V * (1 + k * U * U)
+        sx = np.clip(((su + 1) / 2 * W).astype(np.int32), 0, W - 1)
+        sy = np.clip(((sv + 1) / 2 * H).astype(np.int32), 0, H - 1)
+        outside = (np.abs(su) > 1) | (np.abs(sv) > 1)
+        return np, (sx * H + sy).ravel(), outside
+
+    def to_tube(self, r):
+        """Where a rectangle of the flat picture shows on the tube (for clicks)."""
+        k = self.CURVE
+
+        def pt(x, y):
+            sx, sy = x / W * 2 - 1, y / H * 2 - 1
+            u, v = sx, sy
+            for _ in range(6):
+                u, v = sx / (1 + k * v * v), sy / (1 + k * u * u)
+            return (u + 1) / 2 * W, (v + 1) / 2 * H
+        x0, y0 = pt(r.left, r.top)
+        x1, y1 = pt(r.right, r.bottom)
+        return self.pg.Rect(round(x0), round(y0), round(x1 - x0), round(y1 - y0))
+
+    # ---- drawing helpers
+    def t(self, s, font, col, pos, anchor="topleft"):
         img = font.render(s, True, col)
         r = img.get_rect(**{anchor: pos})
         self.scr.blit(img, r)
         return r
 
-    def inverse(self, s, font, pos, anchor="topleft", pad=6):
-        img = font.render(s, True, GBG)
+    def px(self, s, font, col, pos, anchor="topleft", bg=None):
+        """Chunky lettering: drawn small without smoothing, then doubled."""
+        img = font.render(s, False, col, bg) if bg else font.render(s, False, col)
+        img = self.pg.transform.scale(img, (img.get_width() * 2, img.get_height() * 2))
         r = img.get_rect(**{anchor: pos})
-        self.pg.draw.rect(self.scr, G, r.inflate(pad * 2, 4))
         self.scr.blit(img, r)
-        return r.inflate(pad * 2, 4)
+        return r
 
-    def icon(self, menu, app, size):
-        key = (app.id, size)
-        if key not in self.icons:
+    def brackets(self, r, col, n=16, w=2):
+        pg = self.pg
+        for cx, cy, dx, dy in ((r.left, r.top, 1, 1), (r.right - 1, r.top, -1, 1), (r.left, r.bottom - 1, 1, -1),
+                               (r.right - 1, r.bottom - 1, -1, -1)):
+            pg.draw.line(self.scr, col, (cx, cy), (cx + dx * n, cy), w)
+            pg.draw.line(self.scr, col, (cx, cy), (cx, cy + dy * n), w)
+
+    def gauge(self, x, y, label, frac, value, bad=False):
+        B, M, D, BG = self.pal
+        pg = self.pg
+        self.t(label, self.f_sm, M, (x, y))
+        level = self.BAD if bad or (frac or 0) >= 0.9 else self.WARN if (frac or 0) >= 0.7 else self.OK
+        if bad:
+            r = self.t(" " + value + " ", self.f_sm, BG, (x + 238, y), "topright")
+            pg.draw.rect(self.scr, self.BAD, r)
+            self.t(" " + value + " ", self.f_sm, BG, (x + 238, y), "topright")
+        else:
+            self.t(value, self.f_sm, B, (x + 238, y), "topright")
+        segs = 15
+        on = 0 if frac is None else max(1 if frac > 0 else 0, min(segs, round(frac * segs)))
+        for i in range(segs):
+            rr = pg.Rect(x + i * 16, y + 24, 13, 15)
+            if i < on:
+                pg.draw.rect(self.scr, level, rr)
+            else:
+                pg.draw.rect(self.scr, D, rr, 1)
+
+    def icon(self, menu, app):
+        if app.id not in self.icons:
             pg = self.pg
-            src = menu.icon(app, size)
+            src = menu.icon(app, 192)
             img = None
-            if src is not None:
+            if src is not None and self.color_icons:            # its own colours, a little pixelated
+                img = pg.transform.scale(pg.transform.smoothscale(src, (96, 96)), (192, 192))
+            elif src is not None:
                 img = pg.transform.grayscale(src) if hasattr(pg.transform, "grayscale") else src.copy()
+                img = pg.transform.smoothscale(img, (64, 64))           # coarse pixels...
                 tint = pg.Surface(img.get_size(), pg.SRCALPHA)
-                tint.fill((G[0], G[1], G[2], 255))
+                tint.fill(self.pal[0] + (255,))
                 img.blit(tint, (0, 0), special_flags=pg.BLEND_RGBA_MULT)
-            self.icons[key] = img
-        return self.icons[key]
+                img = pg.transform.scale(img, (192, 192))                # ...shown big
+            self.icons[app.id] = img
+        return self.icons[app.id]
 
+    # ---- the frame
     def draw(self, menu, apps, sel, conf, note, countdown, problems, pending):
-        pg, scr = self.pg, self.scr
         now = time.time()
         blink = int(now * 2) % 2 == 0
         left, right, alert = menu.status.get()
+        nums = dict(menu.status.nums)
         key = (tuple(a.id for a in apps), sel, conf.get("default"), note, countdown, tuple(problems), pending,
-               tuple(left), right, alert, blink)
+               tuple(left), right, alert, time.strftime("%H:%M"))
+        pg, out = self.pg, self.scr
         if self.last is not None and self.last[0] == key:
-            return self.last[1]                             # nothing changed: the screen still shows this frame
-        scr.fill(GBG)
-        # status line: bracketed fields; anything not normal is shown in inverse video
-        rs = self.short(right[0])
-        x = 34
-        for txt, col in left:
-            s = self.short(txt)
-            if x + self.f_sm.size(s)[0] > W - 34 - self.f_sm.size(rs)[0] - 20:
-                break
-            r = self.inverse(s, self.f_sm, (x, 18), pad=2) if col in (WARN, BAD) else self.t(s, self.f_sm, GM, (x, 18))
-            x = r.right + 12
-        self.t(rs, self.f_sm, GM, (W - 34, 18), "topright")
-        pg.draw.line(scr, GD, (30, 50), (W - 30, 50))
-        pg.draw.line(scr, GD, (30, 54), (W - 30, 54))
-        y = 66
-        if alert:
-            if blink or not alert[1]:
-                self.inverse("!! WEATHER ALERT: " + alert[0].upper() + " !!", self.f_sm, (W // 2, y + 2), "midtop")
+            if blink == self.shown_blink:
+                return self.last[1]                         # the screen already shows this
+            out.blit(self.final, (0, 0))                    # only the cursor blinks: no need to draw it all again
+        else:
+            self.scr = self.canvas
+            try:
+                rects, acts = self.frame_(menu, apps, sel, conf, note, countdown, problems, pending, nums, alert,
+                                          now)
+            finally:
+                self.scr = out
+            c = self.canvas
+            small = pg.transform.smoothscale(c, (W // 4, H // 4))       # bloom
+            bloom = pg.transform.smoothscale(small, (W, H))
+            bloom.fill((120, 120, 120), special_flags=pg.BLEND_MULT)
+            c.blit(bloom, (0, 0), special_flags=pg.BLEND_ADD)
+            if self.map is None:
+                out.blit(c, (0, 0))
             else:
-                self.t("!! WEATHER ALERT: " + alert[0].upper() + " !!", self.f_sm, G, (W // 2, y + 2), "midtop")
-            y += 36
-        self.t("BANDWAGON FIELD TERMINAL", self.f_big, G, (40, y))
-        self.t("UNIT " + socket.gethostname().upper(), self.f_sm, GM, (W - 40, y + 18), "topright")
-        prompt = "> SELECT A PROGRAM AND PRESS ENTER"
-        r = self.t(prompt, self.f_sm, GM, (42, y + 62))
-        if blink:
-            pg.draw.rect(scr, G, (r.right + 8, r.top + 2, 12, r.height - 4))
+                np, idx, outside = self.map
+                flat = pg.surfarray.array3d(c).reshape(-1, 3)
+                pic = flat[idx].reshape(W, H, 3)
+                pic[outside] = 0
+                pg.surfarray.blit_array(out, pic)
+            out.blit(self.lines, (0, 0))                    # scan lines on the tube itself, so they stay straight
+            out.blit(self.tube, (0, 0))
+            self.final = out.copy()
+            res = ([(self.to_tube(r), i) for r, i in rects], [(self.to_tube(r), a) for r, a in acts])
+            self.cursor_t = self.to_tube(self.cursor) if self.cursor else None
+            self.last = (key, res)
+        if blink and self.cursor_t:
+            pg.draw.rect(out, self.A, self.cursor_t)
+        self.shown_blink = blink
+        return self.last[1]
+
+    def frame_(self, menu, apps, sel, conf, note, countdown, problems, pending, nums, alert, now):
+        pg, scr = self.pg, self.scr
+        B, M, D, BG = self.pal
+        blink = True                                        # warnings stand in inverse video; only the cursor blinks
+        self.cursor = None
+        scr.fill(BG)
+        L, R = 74, W - 74
+        # header
+        self.px(self.title, self.p_big, B, (L, 40))
+        self.px(time.strftime("%H:%M", time.localtime(now)), self.p_big, self.A, (R, 40), "topright")
+        self.t(time.strftime("%a %d %b %Y", time.localtime(now)).upper(), self.f_sm, M, (R, 102), "topright")
+        net = "NO NETWORK" if not nums.get("iface") else "%s %s" % (
+            "WIFI %d%%" % nums["wifi"] if nums.get("wifi") is not None else "WIRED", nums.get("ip", ""))
+        self.t("UNIT %s  ::  %s" % (socket.gethostname().upper(), net), self.f_sm, M, (L + 2, 102))
+        pg.draw.line(scr, self.A if self.A != B else M, (L, 132), (R, 132), 2)
+        pg.draw.line(scr, D, (L, 137), (R, 137), 1)
+        # gauges
+        y = 152
+        gx = [L, L + 280, L + 560, L + 840]
+        cpu = nums.get("cpu")
+        self.gauge(gx[0], y, "CPU LOAD", None if cpu is None else cpu / 100, "--" if cpu is None else "%d%%" % cpu)
+        tc = nums.get("temp")
+        self.gauge(gx[1], y, "CORE TEMP", None if tc is None else (tc - 30) / 55,
+                   "--" if tc is None else "%.0f C" % tc, bad=bool(tc and tc >= 70))
+        mu, mt = nums.get("mem"), nums.get("memtotal")
+        self.gauge(gx[2], y, "MEMORY", mu / mt if mt else None, "%.1f/%.0fG" % (mu / 1e9, mt / 1e9) if mt else "--")
+        df, dt = nums.get("disk"), nums.get("disktotal")
+        self.gauge(gx[3], y, "STORAGE", 1 - df / dt if dt else None, "%.0fG FREE" % (df / 1e9) if dt else "--",
+                   bad=bool(dt and df < 1e9))
+        pw = nums.get("power")
+        pg.draw.line(scr, D, (L, 208), (R, 208), 1)
+        y = 220
+        if pw and pw[1] != GOOD:
+            msg = "!! POWER: %s !!" % pw[0].upper()
+            r = self.t(msg, self.f, BG, (W // 2, y), "midtop")
+            if blink:
+                pg.draw.rect(scr, self.BAD, r.inflate(16, 4))
+            self.t(msg, self.f, BG if blink else B, (W // 2, y), "midtop")
+            y += 32
+        if alert:
+            msg = "!! WEATHER ALERT: %s !!" % alert[0].upper()
+            r = self.t(msg, self.f, BG, (W // 2, y), "midtop")
+            if blink or not alert[1]:
+                pg.draw.rect(scr, self.BAD if alert[1] else self.WARN, r.inflate(16, 4))
+            self.t(msg, self.f, BG if (blink or not alert[1]) else B, (W // 2, y), "midtop")
+            y += 32
+        top = y + 12
+        # programs, left
+        self.t("// PROGRAMS", self.f_sm, D, (L, top))
         rects = []
         if not apps:
-            self.t("NO PROGRAMS INSTALLED IN " + APPS_DIR.upper(), self.f_mid, G, (42, 250))
-        n = max(len(apps), 1)
-        per_row = min(n, 4)
-        bw = 300 if per_row <= 3 else 262
-        gap = 50 if per_row <= 3 else 24
-        bh = 310
-        top = y + 112
-        for i, a in enumerate(apps[:8]):
-            row, col = divmod(i, per_row)
-            in_row = min(per_row, len(apps) - row * per_row)
-            x0 = (W - (in_row * bw + (in_row - 1) * gap)) // 2
-            box = pg.Rect(x0 + col * (bw + gap), top + row * (bh + 16), bw, bh)
-            on = i == sel
-            pg.draw.rect(scr, G if on else GD, box, 3 if on else 1)
-            if on:                                          # corner brackets on the selected one
-                for cx, cy, dx, dy in ((box.left, box.top, 1, 1), (box.right - 1, box.top, -1, 1),
-                                       (box.left, box.bottom - 1, 1, -1), (box.right - 1, box.bottom - 1, -1, -1)):
-                    pg.draw.line(scr, G, (cx - dx * 8, cy - dy * 8), (cx + dx * 26, cy - dy * 8), 3)
-                    pg.draw.line(scr, G, (cx - dx * 8, cy - dy * 8), (cx - dx * 8, cy + dy * 26), 3)
-            self.t("%02d" % (i + 1), self.f_xs, GM, (box.left + 10, box.top + 8))
-            if conf.get("default") == a.id:
-                self.t("DEFAULT", self.f_xs, GM, (box.right - 10, box.top + 8), "topright")
-            size = 160
-            img = self.icon(menu, a, size)
-            ir = pg.Rect(0, 0, size, size)
-            ir.midtop = (box.centerx, box.top + 30)
+            self.t("NO PROGRAMS INSTALLED", self.f, B, (L, top + 40))
+        ih = 62
+        for i, a in enumerate(apps[:6]):
+            r = pg.Rect(L, top + 30 + i * ih, 470, ih - 10)
+            name = a.name.upper()
+            if i == sel:
+                pg.draw.rect(scr, self.A, r)
+                self.px("> " + name, self.p_mid, BG, (r.left + 12, r.centery), "midleft")
+                if conf.get("default") == a.id:
+                    self.t("AUTO", self.f_sm, BG, (r.right - 12, r.centery), "midright")
+            else:
+                self.px("  " + name, self.p_mid, M, (r.left + 12, r.centery), "midleft")
+                if conf.get("default") == a.id:
+                    self.t("AUTO", self.f_sm, D, (r.right - 12, r.centery), "midright")
+            rects.append((r, i))
+        # the chosen program, right
+        panel = pg.Rect(L + 510, top + 8, R - L - 510, 372)
+        pg.draw.rect(scr, D, panel, 1)
+        self.brackets(panel.inflate(8, 8), self.A)
+        lab = self.t(" PROGRAM DATA ", self.f_sm, self.A, (panel.left + 18, panel.top), "midleft")
+        pg.draw.rect(scr, BG, lab)
+        self.t(" PROGRAM DATA ", self.f_sm, self.A, (panel.left + 18, panel.top), "midleft")
+        if apps:
+            a = apps[min(sel, len(apps) - 1)]
+            img = self.icon(menu, a)
+            ir = pg.Rect(panel.left + 24, panel.top + 30, 192, 192)
             if img is not None:
-                img.set_alpha(255 if on else 150)
                 scr.blit(img, ir)
             else:
-                pg.draw.rect(scr, GD, ir, 2)
-                self.t(a.name[:1].upper(), self.f_big, G, ir.center, "center")
-            name = a.name.upper()
-            if on:
-                self.inverse(" " + name + " ", self.f_mid, (box.centerx, ir.bottom + 16), "midtop", pad=4)
-            else:
-                self.t(name, self.f_mid, GM, (box.centerx, ir.bottom + 16), "midtop", maxw=bw - 20)
-            desc = (a.desc or "").upper()
-            words, lines, cur = desc.split(), [], ""
-            for w_ in words:                                 # the description, two lines at most
-                if self.f_xs.size((cur + " " + w_).strip())[0] > bw - 30:
+                pg.draw.rect(scr, D, ir, 2)
+            x = ir.right + 26
+            self.px(a.name.upper(), self.p_mid, B, (x, ir.top))
+            words, lines, cur = (a.desc or "").upper().split(), [], ""
+            for w_ in words:
+                if self.f_sm.size((cur + " " + w_).strip())[0] > panel.right - x - 20:
                     lines.append(cur)
                     cur = w_
                 else:
                     cur = (cur + " " + w_).strip()
             if cur:
                 lines.append(cur)
-            for k, ln in enumerate(lines[:2]):
-                self.t(ln, self.f_xs, GM if on else GD, (box.centerx, ir.bottom + 62 + k * 20), "midtop")
-            rects.append((box, i))
-        foot = H - 64
-        if countdown is not None and apps:
-            nm = next((a.name.upper() for a in apps if a.id == conf.get("default")), "?")
-            self.t("AUTO-START %s IN %02d S  -  ANY KEY TO ABORT" % (nm, countdown), self.f_sm, G,
-                   (W // 2, foot - 60), "midtop")
-        if note:
-            self.t("> " + note.upper(), self.f_xs, G, (40, foot - 34), maxw=W - 80)
-        for k, pr in enumerate(problems[:1]):
-            self.t("> MANIFEST PROBLEM: " + pr.upper(), self.f_xs, G, (40, foot - 14), maxw=W - 80)
-        pg.draw.line(scr, GD, (30, foot), (W - 30, foot))
-        self.t("[ENTER] RUN   [D] DEFAULT   [R] RESCAN", self.f_sm, GM, (40, foot + 16))
-        acts = []
-        x = W - 40
-        for fkey, lab, act in (("F11", "POWER OFF", "poweroff"), ("F10", "REBOOT", "reboot")):
-            armed = pending == act
-            s = "[%s AGAIN TO CONFIRM]" % fkey if armed else "[%s %s]" % (fkey, lab)
-            if armed and blink:
-                r = self.inverse(s, self.f_sm, (x, foot + 16), "topright", pad=2)
+            for k, ln in enumerate(lines[:3]):
+                self.t(ln, self.f_sm, M, (x, ir.top + 50 + k * 22))
+            yy = ir.top + 128
+            auto = conf.get("default") == a.id
+            for k_, v_, col in (("STATUS", "READY", self.OK), ("AUTO-START", "YES" if auto else "NO",
+                                                                self.OK if auto else B),
+                                ("SLOT", "%02d OF %02d" % (sel + 1, len(apps)), B)):
+                self.t(k_ + " " + "." * (14 - len(k_)), self.f_sm, D, (x, yy))
+                self.t(v_, self.f_sm, col, (panel.right - 22, yy), "topright")
+                yy += 24
+            if countdown is not None:
+                nm = next((p.name.upper() for p in apps if p.id == conf.get("default")), "?")
+                msg = " AUTO-START %s IN %02d  -  ANY KEY TO ABORT " % (nm, countdown)
+                r = self.t(msg, self.f, BG, (panel.centerx, panel.bottom - 40), "midtop")
+                pg.draw.rect(scr, self.WARN, r)
+                self.t(msg, self.f, BG, (panel.centerx, panel.bottom - 40), "midtop")
             else:
-                r = self.t(s, self.f_sm, G if armed else GM, (x, foot + 16), "topright")
-            acts.append((r.inflate(10, 14), act))
-            x = r.left - 24
-        # glow: a blurred copy of the frame added on top, then the scan lines and corners
-        small = pg.transform.smoothscale(scr, (W // 4, H // 4))
-        bloom = pg.transform.smoothscale(small, (W, H))
-        bloom.fill((90, 90, 90), special_flags=pg.BLEND_MULT)
-        scr.blit(bloom, (0, 0), special_flags=pg.BLEND_ADD)
-        scr.blit(self.overlay, (0, 0))
-        self.last = (key, (rects, acts))
+                r = self.px("> PRESS ENTER TO EXECUTE", self.p_sm, self.A, (panel.left + 24, panel.bottom - 44))
+                self.cursor = pg.Rect(r.right + 6, r.top + 2, 14, r.height - 4)
+            rects.append((panel, min(sel, len(apps) - 1)))
+        # notes and keys
+        foot = H - 82
+        if note:
+            self.t("> " + note.upper(), self.f_sm, M, (L, foot - 26))
+        elif problems:
+            self.t("> MANIFEST PROBLEM: " + problems[0].upper(), self.f_sm, M, (L, foot - 26))
+        pg.draw.line(scr, D, (L, foot), (R, foot), 1)
+        self.t("[ENTER] EXECUTE   [D] AUTO-START   [R] RESCAN", self.f_sm, M, (L, foot + 14))
+        acts = []
+        x = R
+        for fkey, lab_, act in (("F11", "POWER OFF", "poweroff"), ("F10", "REBOOT", "reboot")):
+            armed = pending == act
+            s = "[%s AGAIN TO CONFIRM]" % fkey if armed else "[%s %s]" % (fkey, lab_)
+            r = self.t(s, self.f_sm, BG if armed else M, (x, foot + 14), "topright")
+            if armed:
+                pg.draw.rect(scr, self.BAD, r.inflate(8, 4))
+                self.t(s, self.f_sm, BG, (x, foot + 14), "topright")
+            acts.append((r.inflate(10, 16), act))
+            x = r.left - 22
         return rects, acts
 
 

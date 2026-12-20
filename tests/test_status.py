@@ -90,6 +90,61 @@ class PictureTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr[-800:])
         self.assertTrue(os.path.getsize(shot) > 10000)
 
+    def test_skin_from_settings_draws(self):
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, "launcher.json"), "w") as f:
+            json.dump({"skin": "field-color"}, f)
+        shot = os.path.join(d, "menu.png")
+        env = dict(os.environ, BANDWAGON_DATA=d, SHOT_ARMED="1")
+        r = subprocess.run([sys.executable, os.path.join(HERE, "..", "launcher", "launcher.py"), "--shot", shot],
+                           env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr[-800:])
+        self.assertTrue(os.path.getsize(shot) > 10000)
+
+
+class SkinTests(unittest.TestCase):
+    """The field skin: every program and both power buttons can be tapped, inside the screen; a frame that has not
+    changed is not drawn again; an unknown name is the plain look."""
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+        import pygame
+        pygame.display.init()
+        cls.pg = pygame
+        cls.scr = pygame.display.set_mode((launcher.W, launcher.H))
+
+    @staticmethod
+    def fake(i):
+        class A:
+            pass
+        a = A()
+        a.id, a.name, a.desc, a.icon = "a%d" % i, "App %d" % i, "Does a thing", ""
+        return a
+
+    def test_taps_land_on_screen(self):
+        m = launcher.Menu(self.pg, self.scr)
+        m.set_skin("field-color")
+        m.icon = lambda app, size: None
+        rects, acts = m.draw(self.fake_list(3), 1, {}, "", None, [])
+        screen = self.pg.Rect(0, 0, launcher.W, launcher.H)
+        self.assertEqual(sorted(i for _, i in rects), [0, 1, 1, 2])          # three rows and the data panel
+        self.assertEqual(sorted(a for _, a in acts), ["poweroff", "reboot"])
+        for r, _ in rects + acts:
+            self.assertTrue(screen.contains(r), r)
+        again = m.draw(self.fake_list(3), 1, {}, "", None, [])
+        self.assertIs(again, m.skin.last[1])
+
+    def fake_list(self, n):
+        return [self.fake(i) for i in range(n)]
+
+    def test_unknown_skin_is_plain(self):
+        m = launcher.Menu(self.pg, self.scr)
+        m.set_skin("no-such-skin")
+        self.assertIsNone(m.skin)
+        m.set_skin(None)
+        self.assertIsNone(m.skin)
+
 
 if __name__ == "__main__":
     unittest.main()
