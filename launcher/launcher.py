@@ -310,6 +310,158 @@ def local_ip():
         return "no network"
 
 
+# ---------------------------------------------------------------- the status bar
+STATUS_EVERY = 2.0                 # seconds between readings (the menu draws 20 times a second)
+THROTTLED_SYSFS = "/sys/devices/platform/soc/soc:firmware/get_throttled"
+
+
+def alert_path():
+    """A weather alert the SDR app heard (it writes this file; the menu shows it until it expires)."""
+    return os.path.join(DATA_DIR, "apps", "sdr", "alert.json")
+
+
+def read_text(p, default=""):
+    try:
+        with open(p) as f:
+            return f.read()
+    except OSError:
+        return default
+
+
+def cpu_times(stat_text):
+    """(idle, total) jiffies from /proc/stat's first line, or None."""
+    for ln in stat_text.splitlines():
+        if ln.startswith("cpu "):
+            v = [int(x) for x in ln.split()[1:]]
+            return v[3] + (v[4] if len(v) > 4 else 0), sum(v)
+    return None
+
+
+def cpu_percent(a, b):
+    """CPU use between two cpu_times readings, 0-100."""
+    if not a or not b or b[1] <= a[1]:
+        return 0
+    return round(100.0 * (1.0 - (b[0] - a[0]) / float(b[1] - a[1])))
+
+
+def mem_used(meminfo_text):
+    """(used, total) bytes from /proc/meminfo (used = total - available)."""
+    kv = {}
+    for ln in meminfo_text.splitlines():
+        p = ln.split()
+        if len(p) >= 2 and p[1].isdigit():
+            kv[p[0].rstrip(":")] = int(p[1]) * 1024
+    total = kv.get("MemTotal", 0)
+    return total - kv.get("MemAvailable", total), total
+
+
+def throttle_text(v):
+    """The Pi's power and heat state (vcgencmd get_throttled bits) as (text, colour)."""
+    if v is None:
+        return None
+    if v & 0x1:
+        return "LOW VOLTAGE", BAD
+    if v & 0x4 or v & 0x8:
+        return "HOT: slowed down", WARN
+    if v & 0x10000:
+        return "Power dipped earlier", WARN
+    return "Power OK", GOOD
+
+
+def read_throttled():
+    t = read_text(THROTTLED_SYSFS).strip()
+    if t:
+        try:
+            return int(t, 16)
+        except ValueError:
+            pass
+    try:
+        out = subprocess.run(["vcgencmd", "get_throttled"], capture_output=True, text=True, timeout=2).stdout
+        return int(out.strip().split("=")[1], 16)
+    except Exception:
+        return None
+
+
+def default_iface(route_text):
+    for ln in route_text.splitlines()[1:]:
+        p = ln.split()
+        if len(p) > 2 and p[1] == "00000000":
+            return p[0]
+    return None
+
+
+def wifi_quality(wireless_text, iface):
+    """Signal quality 0-100 for iface from /proc/net/wireless (its link value is out of 70), or None."""
+    for ln in wireless_text.splitlines():
+        if ln.strip().startswith(iface + ":"):
+            try:
+                return min(100, round(float(ln.split()[2].rstrip(".")) * 100 / 70))
+            except (IndexError, ValueError):
+                return None
+    return None
+
+
+def gb(n):
+    return "%.0f GB" % (n / 1e9) if n >= 10e9 else "%.1f GB" % (n / 1e9)
+
+
+class Status:
+    """What the status bar shows, read again every STATUS_EVERY seconds: a list of (text, colour) for the left side,
+    the network for the right, and an alert (text, warning) or None."""
+
+    def __init__(self):
+        self.at = 0.0
+        self.cpu = None
+        self.left, self.right, self.alert = [], ("", DIM), None
+
+    def get(self, now=None):
+        now = time.time() if now is None else now
+        if now - self.at >= STATUS_EVERY:
+            self.at = now
+            self.read(now)
+        return self.left, self.right, self.alert
+
+    def read(self, now):
+        left = [(time.strftime("%H:%M  %a %d %b", time.localtime(now)), TEXT)]
+        t = read_text("/sys/class/thermal/thermal_zone0/temp").strip()
+        c = cpu_times(read_text("/proc/stat"))
+        pct = cpu_percent(self.cpu, c)
+        self.cpu = c
+        if t.isdigit():
+            deg = int(t) / 1000.0
+            left.append(("CPU %.0f C  %d%%" % (deg, pct), BAD if deg >= 80 else WARN if deg >= 70 else TEXT))
+        used, total = mem_used(read_text("/proc/meminfo"))
+        if total:
+            left.append(("RAM %.1f/%s" % (used / 1e9, gb(total)), WARN if used > 0.9 * total else TEXT))
+        try:
+            s = os.statvfs("/")
+            free = s.f_bavail * s.f_frsize
+            left.append(("Disk %s free" % gb(free), WARN if free < 1e9 else TEXT))
+        except OSError:
+            pass
+        th = throttle_text(read_throttled())
+        if th:
+            left.append(th)
+        self.left = left
+        iface = default_iface(read_text("/proc/net/route"))
+        if iface is None:
+            self.right = ("No network", WARN)
+        else:
+            q = wifi_quality(read_text("/proc/net/wireless"), iface) if iface.startswith("wl") else None
+            kind = "Wi-Fi %d%%" % q if q is not None else "Wi-Fi" if iface.startswith("wl") else "Wired"
+            self.right = ("%s  %s  %s" % (socket.gethostname(), kind, local_ip()), TEXT)
+        self.alert = None
+        try:
+            a = json.loads(read_text(alert_path()) or "null")
+            if isinstance(a, dict) and float(a.get("expires", 0)) > now and a.get("text"):
+                self.alert = (str(a["text"]), bool(a.get("warning")))
+        except (ValueError, TypeError):
+            pass
+
+
+BAR_H = 34
+
+
 class Menu:
     def __init__(self, pygame, screen):
         self.pg = pygame
@@ -320,6 +472,28 @@ class Menu:
         self.f_mid = pygame.font.Font(name, 28)
         self.f_small = pygame.font.Font(name, 20)
         self.icons = {}
+        self.status = Status()
+
+    def status_bar(self):
+        """The strip along the top: time, CPU, memory, disk, power on the left, the network on the right; a weather
+        alert from the SDR app as a band under it. Returns how far down it reaches."""
+        pg, scr = self.pg, self.scr
+        left, right, alert = self.status.get()
+        pg.draw.rect(scr, (10, 12, 17), (0, 0, W, BAR_H))
+        pg.draw.line(scr, EDGE, (0, BAR_H - 1), (W, BAR_H - 1))
+        r = self.text(right[0], self.f_small, right[1], (W - 24, BAR_H // 2), "midright")
+        x = 24
+        for txt, col in left:
+            if x + self.f_small.size(txt)[0] > r.left - 24:
+                break                                       # no room left: the network stays readable
+            x = self.text(txt, self.f_small, col, (x, BAR_H // 2), "midleft").right + 26
+        if not alert:
+            return BAR_H
+        band = pg.Rect(0, BAR_H, W, 36)
+        pg.draw.rect(scr, (150, 40, 40) if alert[1] else (150, 110, 30), band)
+        self.text("WEATHER ALERT:  " + alert[0], self.f_small, (255, 255, 255), (24, band.centery), "midleft",
+                  maxw=W - 48)
+        return band.bottom
 
     def text(self, s, font, col, pos, anchor="topleft", maxw=None):
         if maxw:
@@ -359,8 +533,8 @@ class Menu:
         pg = self.pg
         scr = self.scr
         scr.fill(BG)
-        self.text("Launcher", self.f_big, TEXT, (48, 36))
-        self.text("%s   %s" % (socket.gethostname(), local_ip()), self.f_small, DIM, (W - 48, 52), "topright")
+        below = self.status_bar()
+        self.text("Launcher", self.f_big, TEXT, (48, below + 20))
         rects = []
         if not apps:
             self.text("No apps installed.", self.f_mid, WARN, (48, 130))
