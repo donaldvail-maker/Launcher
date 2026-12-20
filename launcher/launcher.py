@@ -627,16 +627,16 @@ FIELD_SKINS = {
     # white, with colour: an accent for the selection and frames, gauges green / amber / red, icons in colour
     "field-color": {"pal": ((236, 240, 232), (182, 190, 176), (78, 86, 80), (9, 11, 12)),
                     "title": "OUTPOST FIELD TERMINAL", "accent": (90, 200, 255), "ok": (110, 226, 120),
-                    "warn": (255, 188, 64), "bad": (255, 84, 64), "color_icons": True},
+                    "warn": (255, 188, 64), "bad": (255, 84, 64), "color_icons": True,
+                    # a flat, clearer screen: no bulge, light scan lines and glow, sharp icons and names
+                    "curve": 0.0, "scan": 28, "glow": 45, "sharp": True},
 }
 
 
 class FieldSkin:
-    """A rugged field computer on a curved monochrome tube: chunky pixel lettering, live gauges, the programs as a
-    menu on the left and the chosen one's data on the right, bloom, scan lines, a bulging screen and glass glare.
+    """A rugged field computer on a tube: big lettering, live gauges, the programs as a menu on the left and the
+    chosen one's data on the right, bloom, scan lines, glass glare; the screen can bulge (curve) or be flat.
     Same keys; a tap on a program (or on its data panel) starts it, as before."""
-
-    CURVE = 0.055
 
     def __init__(self, pg, scr, look):
         self.pg, self.scr = pg, scr
@@ -646,11 +646,17 @@ class FieldSkin:
         self.A, self.OK, self.WARN, self.BAD = (look.get("accent", b), look.get("ok", b), look.get("warn", b),
                                                 look.get("bad", b))
         self.color_icons = look.get("color_icons", False)
+        self.curve = look.get("curve", 0.055)               # how much the screen bulges; 0: flat
+        self.scan = look.get("scan", 95)                    # scan line darkness, 0-255
+        self.glow = look.get("glow", 120)                   # bloom strength, 0-255
+        self.sharp = look.get("sharp", False)               # smooth big lettering and icons instead of chunky
         mono = pg.font.match_font("dejavusansmono,liberationmono,freemono,monospace") or None
         bold = pg.font.match_font("dejavusansmono,liberationmono,freemono,monospace", bold=True) or mono
         self.p_big = pg.font.Font(bold, 25)                 # drawn twice the size, pixel by pixel
         self.p_mid = pg.font.Font(bold, 17)
         self.p_sm = pg.font.Font(bold, 12)
+        self.big_of = {self.p_big: pg.font.Font(bold, 46), self.p_mid: pg.font.Font(bold, 32),
+                       self.p_sm: pg.font.Font(bold, 22)} if self.sharp else {}
         self.f = pg.font.Font(mono, 19)
         self.f_sm = pg.font.Font(mono, 16)
         self.canvas = pg.Surface((W, H)).convert()
@@ -669,9 +675,10 @@ class FieldSkin:
         pg = self.pg
         o = pg.Surface((W, H), pg.SRCALPHA)
         for y in range(0, H, 3):
-            pg.draw.line(o, (0, 0, 0, 95), (0, y), (W, y))
+            pg.draw.line(o, (0, 0, 0, self.scan), (0, y), (W, y))
+        dark = 120 if self.curve else 55
         for i in range(30):
-            pg.draw.rect(o, (0, 0, 0, int(120 * (1 - i / 30) ** 2)), (i * 5, i * 3, W - i * 10, H - i * 6), 5,
+            pg.draw.rect(o, (0, 0, 0, int(dark * (1 - i / 30) ** 2)), (i * 5, i * 3, W - i * 10, H - i * 6), 5,
                          border_radius=90)
         return o
 
@@ -690,18 +697,21 @@ class FieldSkin:
             r = pg.Rect(0, 0, 760 - i * 22, 300 - i * 9)
             r.center = (330, 130)
             pg.draw.ellipse(glare, (255, 255, 255, 2), r)
-        pg.draw.arc(glare, (255, 255, 255, 26), pg.Rect(60, 26, W - 120, 260), 0.35, 2.8, 2)
+        if self.curve:                                      # a curved reflection only on a curved screen
+            pg.draw.arc(glare, (255, 255, 255, 26), pg.Rect(60, 26, W - 120, 260), 0.35, 2.8, 2)
         o.blit(glare, (0, 0))
         return o
 
     def _curve_map(self):
         """For every pixel on the tube, which pixel of the flat picture shows there (a bulging screen); None if
         numpy is missing, then the picture is shown flat."""
+        if not self.curve:
+            return None
         try:
             import numpy as np
         except ImportError:
             return None
-        k = self.CURVE
+        k = self.curve
         u = (np.arange(W) + 0.5) / W * 2 - 1
         v = (np.arange(H) + 0.5) / H * 2 - 1
         U, V = np.meshgrid(u, v, indexing="ij")             # shape (W, H), as surfarray has it
@@ -714,7 +724,9 @@ class FieldSkin:
 
     def to_tube(self, r):
         """Where a rectangle of the flat picture shows on the tube (for clicks)."""
-        k = self.CURVE
+        k = self.curve
+        if not k:
+            return self.pg.Rect(r)
 
         def pt(x, y):
             sx, sy = x / W * 2 - 1, y / H * 2 - 1
@@ -734,9 +746,13 @@ class FieldSkin:
         return r
 
     def px(self, s, font, col, pos, anchor="topleft", bg=None):
-        """Chunky lettering: drawn small without smoothing, then doubled."""
-        img = font.render(s, False, col, bg) if bg else font.render(s, False, col)
-        img = self.pg.transform.scale(img, (img.get_width() * 2, img.get_height() * 2))
+        """Big lettering: chunky (drawn small without smoothing, then doubled), or on a sharp skin drawn smooth at
+        the doubled size."""
+        if self.sharp:
+            img = self.big_of[font].render(s, True, col)
+        else:
+            img = font.render(s, False, col, bg) if bg else font.render(s, False, col)
+            img = self.pg.transform.scale(img, (img.get_width() * 2, img.get_height() * 2))
         r = img.get_rect(**{anchor: pos})
         self.scr.blit(img, r)
         return r
@@ -773,8 +789,8 @@ class FieldSkin:
             pg = self.pg
             src = menu.icon(app, 192)
             img = None
-            if src is not None and self.color_icons:            # its own colours, a little pixelated
-                img = pg.transform.scale(pg.transform.smoothscale(src, (96, 96)), (192, 192))
+            if src is not None and self.color_icons:            # its own colours; sharp, or a little pixelated
+                img = src if self.sharp else pg.transform.scale(pg.transform.smoothscale(src, (96, 96)), (192, 192))
             elif src is not None:
                 img = pg.transform.grayscale(src) if hasattr(pg.transform, "grayscale") else src.copy()
                 img = pg.transform.smoothscale(img, (64, 64))           # coarse pixels...
@@ -808,7 +824,7 @@ class FieldSkin:
             c = self.canvas
             small = pg.transform.smoothscale(c, (W // 4, H // 4))       # bloom
             bloom = pg.transform.smoothscale(small, (W, H))
-            bloom.fill((120, 120, 120), special_flags=pg.BLEND_MULT)
+            bloom.fill((self.glow,) * 3, special_flags=pg.BLEND_MULT)
             c.blit(bloom, (0, 0), special_flags=pg.BLEND_ADD)
             if self.map is None:
                 out.blit(c, (0, 0))
