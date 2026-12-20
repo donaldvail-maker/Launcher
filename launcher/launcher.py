@@ -473,6 +473,14 @@ class Menu:
         self.f_small = pygame.font.Font(name, 20)
         self.icons = {}
         self.status = Status()
+        self.skin = None                                    # set by set_skin: None = the plain look
+
+    def set_skin(self, name):
+        """"terminal": the green-screen look. Anything else: the plain look."""
+        if name != "terminal":
+            self.skin = None
+            return
+        self.skin = TerminalSkin(self.pg, self.scr)
 
     def status_bar(self):
         """The strip along the top: time, CPU, memory, disk, power on the left, the network on the right; a weather
@@ -530,6 +538,8 @@ class Menu:
         return img
 
     def draw(self, apps, sel, conf, note, countdown, problems, pending=None):
+        if self.skin is not None:
+            return self.skin.draw(self, apps, sel, conf, note, countdown, problems, pending)
         pg = self.pg
         scr = self.scr
         scr.fill(BG)
@@ -595,6 +605,198 @@ class Menu:
         return rects, acts
 
 
+# ---------------------------------------------------------------- the green-screen skin
+G = (70, 255, 130)                 # phosphor green
+GM = (40, 170, 85)                 # dimmer
+GD = (20, 90, 45)                  # dim lines
+GBG = (3, 14, 7)                   # the tube's black
+
+
+class TerminalSkin:
+    """An old green-phosphor terminal: monospaced capitals, bracketed fields, the selected program in inverse video,
+    icons tinted green, a soft glow, scan lines and darker corners. Same menu, same keys and clicks as the plain look."""
+
+    def __init__(self, pg, scr):
+        self.pg, self.scr = pg, scr
+        mono = pg.font.match_font("dejavusansmono,liberationmono,freemono,monospace") or None
+        self.f_big = pg.font.Font(mono, 46)
+        self.f_mid = pg.font.Font(mono, 27)
+        self.f_sm = pg.font.Font(mono, 19)
+        self.f_xs = pg.font.Font(mono, 16)
+        self.icons = {}
+        self.overlay = self._overlay().convert_alpha()
+        self.last = None                                    # what the last frame showed, and its buttons
+
+    @staticmethod
+    def short(txt):
+        """Status fields in the terminal's shorter capitals: CPU 38C 4%, RAM 0.3/4.0G, DSK 948G, PWR OK."""
+        s = txt.upper().replace("   ", " ").replace("  ", " ")
+        for a, b in ((" C ", "C "), ("DISK ", "DSK "), (" GB FREE", "G"), (" GB", "G"), ("POWER ", "PWR "),
+                     ("WI-FI ", "WIFI ")):
+            s = s.replace(a, b)
+        return "[" + s + "]"
+
+    def _overlay(self):
+        """Scan lines (every third line darker) and the tube's darker corners, made once."""
+        pg = self.pg
+        o = pg.Surface((W, H), pg.SRCALPHA)
+        for y in range(0, H, 3):
+            pg.draw.line(o, (0, 0, 0, 70), (0, y), (W, y))
+        steps = 40
+        for i in range(steps):                              # vignette: dark rounded frames, fading inwards
+            a = int(150 * (1 - i / steps) ** 2.2)
+            pg.draw.rect(o, (0, 0, 0, a), (i * 4, i * 3, W - i * 8, H - i * 6), 4, border_radius=60)
+        return o
+
+    def t(self, s, font, col, pos, anchor="topleft", maxw=None):
+        if maxw:
+            while len(s) > 3 and font.size(s)[0] > maxw:
+                s = s[:-2]
+        img = font.render(s, True, col)
+        r = img.get_rect(**{anchor: pos})
+        self.scr.blit(img, r)
+        return r
+
+    def inverse(self, s, font, pos, anchor="topleft", pad=6):
+        img = font.render(s, True, GBG)
+        r = img.get_rect(**{anchor: pos})
+        self.pg.draw.rect(self.scr, G, r.inflate(pad * 2, 4))
+        self.scr.blit(img, r)
+        return r.inflate(pad * 2, 4)
+
+    def icon(self, menu, app, size):
+        key = (app.id, size)
+        if key not in self.icons:
+            pg = self.pg
+            src = menu.icon(app, size)
+            img = None
+            if src is not None:
+                img = pg.transform.grayscale(src) if hasattr(pg.transform, "grayscale") else src.copy()
+                tint = pg.Surface(img.get_size(), pg.SRCALPHA)
+                tint.fill((G[0], G[1], G[2], 255))
+                img.blit(tint, (0, 0), special_flags=pg.BLEND_RGBA_MULT)
+            self.icons[key] = img
+        return self.icons[key]
+
+    def draw(self, menu, apps, sel, conf, note, countdown, problems, pending):
+        pg, scr = self.pg, self.scr
+        now = time.time()
+        blink = int(now * 2) % 2 == 0
+        left, right, alert = menu.status.get()
+        key = (tuple(a.id for a in apps), sel, conf.get("default"), note, countdown, tuple(problems), pending,
+               tuple(left), right, alert, blink)
+        if self.last is not None and self.last[0] == key:
+            return self.last[1]                             # nothing changed: the screen still shows this frame
+        scr.fill(GBG)
+        # status line: bracketed fields; anything not normal is shown in inverse video
+        rs = self.short(right[0])
+        x = 34
+        for txt, col in left:
+            s = self.short(txt)
+            if x + self.f_sm.size(s)[0] > W - 34 - self.f_sm.size(rs)[0] - 20:
+                break
+            r = self.inverse(s, self.f_sm, (x, 18), pad=2) if col in (WARN, BAD) else self.t(s, self.f_sm, GM, (x, 18))
+            x = r.right + 12
+        self.t(rs, self.f_sm, GM, (W - 34, 18), "topright")
+        pg.draw.line(scr, GD, (30, 50), (W - 30, 50))
+        pg.draw.line(scr, GD, (30, 54), (W - 30, 54))
+        y = 66
+        if alert:
+            if blink or not alert[1]:
+                self.inverse("!! WEATHER ALERT: " + alert[0].upper() + " !!", self.f_sm, (W // 2, y + 2), "midtop")
+            else:
+                self.t("!! WEATHER ALERT: " + alert[0].upper() + " !!", self.f_sm, G, (W // 2, y + 2), "midtop")
+            y += 36
+        self.t("BANDWAGON FIELD TERMINAL", self.f_big, G, (40, y))
+        self.t("UNIT " + socket.gethostname().upper(), self.f_sm, GM, (W - 40, y + 18), "topright")
+        prompt = "> SELECT A PROGRAM AND PRESS ENTER"
+        r = self.t(prompt, self.f_sm, GM, (42, y + 62))
+        if blink:
+            pg.draw.rect(scr, G, (r.right + 8, r.top + 2, 12, r.height - 4))
+        rects = []
+        if not apps:
+            self.t("NO PROGRAMS INSTALLED IN " + APPS_DIR.upper(), self.f_mid, G, (42, 250))
+        n = max(len(apps), 1)
+        per_row = min(n, 4)
+        bw = 300 if per_row <= 3 else 262
+        gap = 50 if per_row <= 3 else 24
+        bh = 310
+        top = y + 112
+        for i, a in enumerate(apps[:8]):
+            row, col = divmod(i, per_row)
+            in_row = min(per_row, len(apps) - row * per_row)
+            x0 = (W - (in_row * bw + (in_row - 1) * gap)) // 2
+            box = pg.Rect(x0 + col * (bw + gap), top + row * (bh + 16), bw, bh)
+            on = i == sel
+            pg.draw.rect(scr, G if on else GD, box, 3 if on else 1)
+            if on:                                          # corner brackets on the selected one
+                for cx, cy, dx, dy in ((box.left, box.top, 1, 1), (box.right - 1, box.top, -1, 1),
+                                       (box.left, box.bottom - 1, 1, -1), (box.right - 1, box.bottom - 1, -1, -1)):
+                    pg.draw.line(scr, G, (cx - dx * 8, cy - dy * 8), (cx + dx * 26, cy - dy * 8), 3)
+                    pg.draw.line(scr, G, (cx - dx * 8, cy - dy * 8), (cx - dx * 8, cy + dy * 26), 3)
+            self.t("%02d" % (i + 1), self.f_xs, GM, (box.left + 10, box.top + 8))
+            if conf.get("default") == a.id:
+                self.t("DEFAULT", self.f_xs, GM, (box.right - 10, box.top + 8), "topright")
+            size = 160
+            img = self.icon(menu, a, size)
+            ir = pg.Rect(0, 0, size, size)
+            ir.midtop = (box.centerx, box.top + 30)
+            if img is not None:
+                img.set_alpha(255 if on else 150)
+                scr.blit(img, ir)
+            else:
+                pg.draw.rect(scr, GD, ir, 2)
+                self.t(a.name[:1].upper(), self.f_big, G, ir.center, "center")
+            name = a.name.upper()
+            if on:
+                self.inverse(" " + name + " ", self.f_mid, (box.centerx, ir.bottom + 16), "midtop", pad=4)
+            else:
+                self.t(name, self.f_mid, GM, (box.centerx, ir.bottom + 16), "midtop", maxw=bw - 20)
+            desc = (a.desc or "").upper()
+            words, lines, cur = desc.split(), [], ""
+            for w_ in words:                                 # the description, two lines at most
+                if self.f_xs.size((cur + " " + w_).strip())[0] > bw - 30:
+                    lines.append(cur)
+                    cur = w_
+                else:
+                    cur = (cur + " " + w_).strip()
+            if cur:
+                lines.append(cur)
+            for k, ln in enumerate(lines[:2]):
+                self.t(ln, self.f_xs, GM if on else GD, (box.centerx, ir.bottom + 62 + k * 20), "midtop")
+            rects.append((box, i))
+        foot = H - 64
+        if countdown is not None and apps:
+            nm = next((a.name.upper() for a in apps if a.id == conf.get("default")), "?")
+            self.t("AUTO-START %s IN %02d S  -  ANY KEY TO ABORT" % (nm, countdown), self.f_sm, G,
+                   (W // 2, foot - 60), "midtop")
+        if note:
+            self.t("> " + note.upper(), self.f_xs, G, (40, foot - 34), maxw=W - 80)
+        for k, pr in enumerate(problems[:1]):
+            self.t("> MANIFEST PROBLEM: " + pr.upper(), self.f_xs, G, (40, foot - 14), maxw=W - 80)
+        pg.draw.line(scr, GD, (30, foot), (W - 30, foot))
+        self.t("[ENTER] RUN   [D] DEFAULT   [R] RESCAN", self.f_sm, GM, (40, foot + 16))
+        acts = []
+        x = W - 40
+        for fkey, lab, act in (("F11", "POWER OFF", "poweroff"), ("F10", "REBOOT", "reboot")):
+            armed = pending == act
+            s = "[%s AGAIN TO CONFIRM]" % fkey if armed else "[%s %s]" % (fkey, lab)
+            if armed and blink:
+                r = self.inverse(s, self.f_sm, (x, foot + 16), "topright", pad=2)
+            else:
+                r = self.t(s, self.f_sm, G if armed else GM, (x, foot + 16), "topright")
+            acts.append((r.inflate(10, 14), act))
+            x = r.left - 24
+        # glow: a blurred copy of the frame added on top, then the scan lines and corners
+        small = pg.transform.smoothscale(scr, (W // 4, H // 4))
+        bloom = pg.transform.smoothscale(small, (W, H))
+        bloom.fill((90, 90, 90), special_flags=pg.BLEND_MULT)
+        scr.blit(bloom, (0, 0), special_flags=pg.BLEND_ADD)
+        scr.blit(self.overlay, (0, 0))
+        self.last = (key, (rects, acts))
+        return rects, acts
+
+
 def menu_loop(conf, first_boot, note):
     """Show the menu. Returns the chosen App, or the text 'reboot' / 'poweroff'."""
     os.environ.setdefault("SDL_VIDEO_ALLOW_SCREENSAVER", "0")
@@ -605,6 +807,7 @@ def menu_loop(conf, first_boot, note):
         else pygame.display.set_mode((W, H))
     pygame.mouse.set_visible(True)
     menu = Menu(pygame, screen)
+    menu.set_skin(os.environ.get("BANDWAGON_SKIN") or conf.get("skin"))
     apps, problems = scan_apps()
     if problems:
         dlog("manifest problems: %s" % problems)
@@ -774,7 +977,10 @@ def main():
         pygame.display.init()
         scr = pygame.display.set_mode((W, H))
         apps, problems = scan_apps()
-        Menu(pygame, scr).draw(apps, 0, load_conf(), "", None, problems, "reboot" if os.environ.get("SHOT_ARMED") else None)
+        conf = load_conf()
+        m = Menu(pygame, scr)
+        m.set_skin(os.environ.get("BANDWAGON_SKIN") or conf.get("skin"))
+        m.draw(apps, 0, conf, "", None, problems, "reboot" if os.environ.get("SHOT_ARMED") else None)
         pygame.image.save(scr, a[1])
         return 0
     main_loop()
