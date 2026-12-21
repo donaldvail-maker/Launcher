@@ -45,6 +45,15 @@ class ParseTests(unittest.TestCase):
         self.assertIsNone(launcher.throttle_text(None))
 
 
+class ClockTests(unittest.TestCase):
+    def test_twelve_hour_clock(self):
+        at = lambda h, mi: time.mktime((2026, 12, 20, h, mi, 0, 0, 0, -1))     # local time
+        self.assertEqual(launcher.clock12(at(16, 5)), "4:05 PM")
+        self.assertEqual(launcher.clock12(at(9, 30)), "9:30 AM")
+        self.assertEqual(launcher.clock12(at(0, 0)), "12:00 AM")
+        self.assertEqual(launcher.clock12(at(12, 15)), "12:15 PM")
+
+
 class AlertTests(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()

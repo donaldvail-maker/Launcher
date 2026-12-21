@@ -47,6 +47,11 @@ TEXT, DIM, ACC, WARN, GOOD = (225, 230, 240), (130, 138, 156), (90, 160, 255), (
 BAD = (255, 90, 100)
 
 
+def clock12(t=None):
+    """The time on a 12-hour clock: 4:05 PM (no leading zero)."""
+    return time.strftime("%I:%M %p", time.localtime(t)).lstrip("0")
+
+
 def dlog(msg):
     try:
         os.makedirs(LOG_DIR, exist_ok=True)
@@ -423,7 +428,7 @@ class Status:
         return self.left, self.right, self.alert
 
     def read(self, now):
-        left = [(time.strftime("%H:%M  %a %d %b", time.localtime(now)), TEXT)]
+        left = [(clock12(now) + time.strftime("  %a %d %b", time.localtime(now)), TEXT)]
         t = read_text("/sys/class/thermal/thermal_zone0/temp").strip()
         c = cpu_times(read_text("/proc/stat"))
         pct = cpu_percent(self.cpu, c)
@@ -857,7 +862,7 @@ class FieldSkin:
         L, R = 74, W - 74
         # header
         self.px(self.title, self.p_big, B, (L, 40))
-        self.px(time.strftime("%H:%M", time.localtime(now)), self.p_big, self.A, (R, 40), "topright")
+        self.px(clock12(now), self.p_big, self.A, (R, 40), "topright")
         self.t(time.strftime("%a %d %b %Y", time.localtime(now)).upper(), self.f_sm, M, (R, 102), "topright")
         net = "NO NETWORK" if not nums.get("iface") else "%s %s" % (
             "WIFI %d%%" % nums["wifi"] if nums.get("wifi") is not None else "WIRED", nums.get("ip", ""))
